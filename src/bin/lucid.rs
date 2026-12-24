@@ -8,7 +8,7 @@
 
 use clap::{Args, Parser, Subcommand};
 use lucidota_core::correction::CorrectionStore;
-use lucidota_core::gate::{evaluate, Claim, EvidenceRef, Verdict};
+use lucidota_core::gate::{evaluate_resolved, Claim, EvidenceRef, FileEvidenceResolver, Verdict};
 use lucidota_core::lint::lint_text;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -120,7 +120,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 c = c.with_evidence(r);
             }
-            let v = evaluate(&c);
+            // Host-resolved only: pointers naming real files are pinned by
+            // digest; caller prefixes (!/?) no longer move the verdict.
+            let v = evaluate_resolved(&c, &FileEvidenceResolver { observer: "lucid-cli".into() });
             let verdict = match v.verdict {
                 Verdict::Proven => "PROVEN",
                 Verdict::Disproven => "DISPROVEN",

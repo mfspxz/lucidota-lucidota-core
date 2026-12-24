@@ -228,7 +228,12 @@ impl Organelle for LucidotaCore {
                         claim = claim.with_evidence(r);
                     }
                 }
-                let v = gate::evaluate(&claim);
+                // Rows 39+31: host-resolved evidence only; caller
+                // verified/contradicts flags never move the verdict.
+                let v = gate::evaluate_resolved(
+                    &claim,
+                    &gate::FileEvidenceResolver { observer: "ld-organelle".into() },
+                );
                 Ok(serde_json::json!({
                     "verdict": format!("{:?}", v.verdict).to_lowercase(),
                     "claim_laundering_suspect": v.claim_laundering_suspect,
@@ -265,9 +270,12 @@ impl Organelle for LucidotaCore {
                 }
             }
             "fleet_heartbeat" => {
-                let hb = Heartbeat::now(&str_in(&input, "daemon_id")?, parse_role(input.get("role").and_then(|x| x.as_str()).unwrap_or(""))?, parse_state(input.get("state").and_then(|x| x.as_str()).unwrap_or(""))?,
+                let mut hb = Heartbeat::now(&str_in(&input, "daemon_id")?, parse_role(input.get("role").and_then(|x| x.as_str()).unwrap_or(""))?, parse_state(input.get("state").and_then(|x| x.as_str()).unwrap_or(""))?,
                     input.get("seq").and_then(|x| x.as_u64()).unwrap_or(0))
                     .with_readiness(parse_readiness(input.get("readiness").and_then(|x| x.as_str()).unwrap_or("connected"))?);
+                if let Some(tok) = input.get("owner_token").and_then(|x| x.as_u64()) {
+                    hb = hb.with_owner(tok);
+                }
                 let mut s = self.supervisor.lock().map_err(|_| OrganelleError::failed("supervisor lock poisoned"))?;
                 s.heartbeat(hb).map_err(OrganelleError::failed)?;
                 Ok(serde_json::json!({"recorded": true}))
@@ -286,7 +294,7 @@ impl Organelle for LucidotaCore {
             }
             "fleet_claim" => {
                 let mut s = self.supervisor.lock().map_err(|_| OrganelleError::failed("supervisor lock poisoned"))?;
-                let item = s.claim(&str_in(&input, "daemon_id")?);
+                let item = s.claim(&str_in(&input, "daemon_id")?, input.get("owner_token").and_then(|x| x.as_u64()));
                 Ok(serde_json::json!({"claimed": item}))
             }
             "fleet_status" => {
@@ -333,11 +341,16 @@ mod tests {
         assert_eq!(g.output["verdict"], "unknown");
         assert_eq!(g.output["claim_laundering_suspect"], true);
 
-        // gate: verified evidence -> Proven
+        // gate: caller-asserted verified on a non-file pointer -> Unknown
         let g2 = host.call(&ctx, "ld", "gate", serde_json::json!({
             "text": "it works", "evidence": [{"pointer": "test-1", "verified": true}]}))
+            .expect("gate caller-asserted");
+        assert_eq!(g2.output["verdict"], "unknown");
+        // gate: host-resolved file evidence -> Proven
+        let g3 = host.call(&ctx, "ld", "gate", serde_json::json!({
+            "text": "it works", "evidence": [{"pointer": "Cargo.toml"}]}))
             .expect("gate proven");
-        assert_eq!(g2.output["verdict"], "proven");
+        assert_eq!(g3.output["verdict"], "proven");
 
         // lint: banned phrase detected (pure, real code)
         let l = host.call(&ctx, "ld", "lint", serde_json::json!({"text": "it seems to work"})).expect("lint");

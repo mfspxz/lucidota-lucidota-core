@@ -61,7 +61,18 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn sync_parent(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 /// Append-only, hash-chained store of corrections, persisted as JSONL.
+/// Appends hold an inter-process flock across reload+append and fsync
+/// before ack; a torn tail refuses rather than forking the chain.
 pub struct CorrectionStore {
     path: PathBuf,
     entries: Vec<Correction>,
@@ -85,7 +96,12 @@ impl CorrectionStore {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(path, SEED_JSONL)?;
+            // Seed durably: fsync file + parent dir before ack, so a crash
+            // cannot leave a half-seeded store that later opens as truth.
+            let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+            f.write_all(SEED_JSONL.as_bytes())?;
+            f.sync_all()?;
+            sync_parent(path)?;
         }
         let mut store = Self { path: path.to_path_buf(), entries: Vec::new() };
         store.load()?;
@@ -131,12 +147,39 @@ impl CorrectionStore {
     }
 
     fn add_at(&mut self, ts: DateTime<Utc>, rule: &str, category: &str, source: &str) -> io::Result<&Correction> {
-        let id = self.entries.len() as u64;
-        let prev_hash = self.entries.last().map(|c| c.hash.clone()).unwrap_or_else(|| "GENESIS".into());
-        let c = Correction::new(id, ts, rule, category, source, &prev_hash);
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        writeln!(f, "{}", serde_json::to_string(&c).unwrap())?;
-        self.entries.push(c);
+        // Inter-process lock across reload-tail + append + fsync: two
+        // writers can no longer fork the chain, and an acked correction
+        // survives a crash (sync_all before return).
+        let lock_path = self.path.with_extension("jsonl.lock");
+        let lock_file = OpenOptions::new().create(true).write(true).open(&lock_path)?;
+        lock_file.lock()?;
+        let result = (|| {
+            // Reload under the lock: another writer may have appended
+            // since this store opened; id/prev must extend the real tail.
+            let mut fresh = Self { path: self.path.clone(), entries: Vec::new() };
+            fresh.load()?;
+            if !fresh.verify_chain() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "correction chain broken — refusing to append"));
+            }
+            // Torn tail (crash mid-append): refuse, never concatenate onto
+            // a partial line and silently fork/corrupt the chain.
+            let bytes = fs::read(&self.path)?;
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "correction store torn tail — refusing to append"));
+            }
+            let id = fresh.entries.len() as u64;
+            let prev_hash = fresh.entries.last().map(|c| c.hash.clone()).unwrap_or_else(|| "GENESIS".into());
+            let c = Correction::new(id, ts, rule, category, source, &prev_hash);
+            let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
+            writeln!(f, "{}", serde_json::to_string(&c).unwrap())?;
+            f.sync_all()?;
+            sync_parent(&self.path)?;
+            fresh.entries.push(c);
+            self.entries = fresh.entries;
+            Ok(())
+        })();
+        let _ = lock_file.unlock();
+        result?;
         Ok(self.entries.last().unwrap())
     }
 
@@ -259,6 +302,38 @@ mod tests {
         let pair = seeded();
         let s = store(&pair);
         assert_eq!(s.list()[0].prev_hash, "GENESIS");
+    }
+
+    #[test]
+    fn concurrent_stores_do_not_fork_chain() {
+        // Two open stores (two writers) interleaving appends: ids stay
+        // contiguous and the chain verifies — no fork.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.jsonl");
+        let mut a = CorrectionStore::open(&p).unwrap();
+        let mut b = CorrectionStore::open(&p).unwrap();
+        a.add("rule from a", "autonomy", "test").unwrap();
+        b.add("rule from b", "autonomy", "test").unwrap();
+        a.add("second from a", "autonomy", "test").unwrap();
+        let s = CorrectionStore::open(&p).unwrap();
+        assert_eq!(s.len(), 13);
+        assert!(s.verify_chain());
+        for (i, c) in s.list().iter().enumerate() {
+            assert_eq!(c.id, i as u64);
+        }
+    }
+
+    #[test]
+    fn torn_tail_refuses_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.jsonl");
+        let mut s = CorrectionStore::open(&p).unwrap();
+        // Simulate crash mid-append: partial line, no newline. (Open
+        // would also refuse; append must refuse even on a live store.)
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        write!(f, "{{\"id\":10,\"rule\":\"partial").unwrap();
+        drop(f);
+        assert!(s.add("after torn", "autonomy", "test").is_err());
     }
 
     #[test]

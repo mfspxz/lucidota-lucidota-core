@@ -21,7 +21,9 @@
 //!     `startup_deadline_secs` (default 60s, separate from the heartbeat bound)?
 //! Re-registration fences stale owners: `register()`/`reregister()` issue an
 //! epoch token, heartbeats carrying an older token are rejected, and the old
-//! incarnation's claimed tasks are released back to the queue.
+//! incarnation's claimed tasks are released back to the queue. Claim,
+/// complete, and progress carry the same token and are fenced identically
+/// (Wave 2 row 38: fencing previously engaged only on heartbeat).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -326,12 +328,25 @@ impl Supervisor {
         self.queue.push(TaskItem { id: id.into(), payload: payload.into(), claimed_by: None, claimed_at: None });
     }
 
+    /// Fencing check shared by heartbeat/claim/complete/progress: once an
+    /// epoch exists for a daemon, only that exact token is admitted; `None`
+    /// (legacy) is admitted only while no epoch was ever issued.
+    fn fenced(&self, daemon_id: &str, owner_token: Option<u64>) -> bool {
+        match self.owner_token.get(daemon_id).copied() {
+            Some(epoch) => owner_token == Some(epoch),
+            None => true,
+        }
+    }
+
     /// A daemon claims the oldest unclaimed task at `now`. A daemon the
     /// supervisor knows about must be Ready or Executing to be admitted;
     /// Connected / Recovering / Stalled daemons are refused, so a heartbeat
     /// never substitutes for admission. Unknown daemons take the legacy path
     /// (admitted) so pre-readiness callers keep working.
-    pub fn claim_at(&mut self, daemon_id: &str, now: DateTime<Utc>) -> Option<TaskItem> {
+    pub fn claim_at(&mut self, daemon_id: &str, owner_token: Option<u64>, now: DateTime<Utc>) -> Option<TaskItem> {
+        if !self.fenced(daemon_id, owner_token) {
+            return None;
+        }
         if let Some(hb) = self.heartbeats.get(daemon_id) {
             if !matches!(hb.readiness, Readiness::Ready | Readiness::Executing) {
                 return None;
@@ -345,12 +360,15 @@ impl Supervisor {
     }
 
     /// Legacy convenience wrapper; deterministic callers should use `claim_at`.
-    pub fn claim(&mut self, daemon_id: &str) -> Option<TaskItem> {
-        self.claim_at(daemon_id, Utc::now())
+    pub fn claim(&mut self, daemon_id: &str, owner_token: Option<u64>) -> Option<TaskItem> {
+        self.claim_at(daemon_id, owner_token, Utc::now())
     }
 
     /// Mark a claimed task complete. Returns false unless this daemon held it.
-    pub fn complete(&mut self, daemon_id: &str, task_id: &str) -> bool {
+    pub fn complete(&mut self, daemon_id: &str, owner_token: Option<u64>, task_id: &str) -> bool {
+        if !self.fenced(daemon_id, owner_token) {
+            return false;
+        }
         if let Some(pos) = self.queue.iter().position(|t| {
             t.id == task_id && t.claimed_by.as_deref() == Some(daemon_id)
         }) {
@@ -363,7 +381,10 @@ impl Supervisor {
     /// A claimed task reports real progress, refreshing its stall clock.
     /// This is the legitimate escape hatch for long tasks: progress must be
     /// reported, not merely heartbeated.
-    pub fn report_progress(&mut self, daemon_id: &str, task_id: &str, now: DateTime<Utc>) -> bool {
+    pub fn report_progress(&mut self, daemon_id: &str, owner_token: Option<u64>, task_id: &str, now: DateTime<Utc>) -> bool {
+        if !self.fenced(daemon_id, owner_token) {
+            return false;
+        }
         if let Some(task) = self.queue.iter_mut().find(|t| {
             t.id == task_id && t.claimed_by.as_deref() == Some(daemon_id)
         }) {
@@ -430,9 +451,9 @@ mod tests {
         let mut s = Supervisor::new(60);
         s.enqueue("t1", "first");
         s.enqueue("t2", "second");
-        assert_eq!(s.claim("w1").unwrap().id, "t1");
-        assert_eq!(s.claim("w2").unwrap().id, "t2");
-        assert!(s.claim("w3").is_none());
+        assert_eq!(s.claim("w1", None).unwrap().id, "t1");
+        assert_eq!(s.claim("w2", None).unwrap().id, "t2");
+        assert!(s.claim("w3", None).is_none());
         assert_eq!(s.queue_depth(), 0);
     }
 
@@ -456,7 +477,7 @@ mod tests {
         let mut s = Supervisor::new(60); // execution stall default: 2 * 60 = 120s
         s.enqueue("t1", "work");
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000))).unwrap();
-        assert_eq!(s.claim_at("w1", t(1000)).unwrap().id, "t1");
+        assert_eq!(s.claim_at("w1", None, t(1000)).unwrap().id, "t1");
         // Worker keeps heartbeating, now Executing, still not completing.
         for (i, ts) in [1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110].iter().enumerate() {
             s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 2 + i as u64, t(*ts))).unwrap();
@@ -512,11 +533,11 @@ mod tests {
         s.enqueue("t1", "work");
         // Connected (heartbeating) but not Ready: claim refused.
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Connected, 1, t(1000))).unwrap();
-        assert!(s.claim_at("w1", t(1000)).is_none());
+        assert!(s.claim_at("w1", None, t(1000)).is_none());
         assert_eq!(s.queue_depth(), 1);
         // Same daemon, now Ready: admitted.
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 2, t(1001))).unwrap();
-        assert_eq!(s.claim_at("w1", t(1001)).unwrap().id, "t1");
+        assert_eq!(s.claim_at("w1", None, t(1001)).unwrap().id, "t1");
     }
 
     #[test]
@@ -525,7 +546,7 @@ mod tests {
         s.enqueue("t1", "work");
         let tok1 = s.register("w1");
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)).with_owner(tok1)).unwrap();
-        assert_eq!(s.claim_at("w1", t(1000)).unwrap().id, "t1");
+        assert_eq!(s.claim_at("w1", Some(tok1), t(1000)).unwrap().id, "t1");
         assert_eq!(s.queue_depth(), 0);
         // Old incarnation restarts: new epoch, its claims are released.
         let tok2 = s.reregister("w1");
@@ -543,14 +564,37 @@ mod tests {
         let mut s = Supervisor::new(60);
         s.enqueue("t1", "long job");
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000))).unwrap();
-        s.claim_at("w1", t(1000)).unwrap();
+        s.claim_at("w1", None, t(1000)).unwrap();
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 2, t(1100))).unwrap();
-        assert!(s.report_progress("w1", "t1", t(1100)));
+        assert!(s.report_progress("w1", None, "t1", t(1100)));
         // 121s after claim but only 21s after progress: not stalled.
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 3, t(1121))).unwrap();
         assert!(s.tick(t(1121)).is_empty());
         // 121s after the last progress report: stalled.
         s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 4, t(1221))).unwrap();
         assert_eq!(s.tick(t(1221)), vec!["w1".to_string()]);
+    }
+
+    #[test]
+    fn stale_epoch_cannot_claim_complete_or_progress() {
+        // Row 38 negative control: fencing must engage on claim/complete/
+        // progress, not only heartbeat.
+        let mut s = Supervisor::new(60);
+        s.enqueue("t1", "work");
+        s.enqueue("t2", "more");
+        let tok1 = s.register("w1");
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)).with_owner(tok1)).unwrap();
+        assert_eq!(s.claim_at("w1", Some(tok1), t(1000)).unwrap().id, "t1");
+        let tok2 = s.reregister("w1");
+        // Stale epoch: claim, complete, progress all refused; None refused too.
+        assert!(s.claim_at("w1", Some(tok1), t(1001)).is_none());
+        assert!(s.claim_at("w1", None, t(1001)).is_none());
+        assert!(!s.complete("w1", Some(tok1), "t1"));
+        assert!(!s.report_progress("w1", Some(tok1), "t1", t(1001)));
+        // Current epoch: heartbeat, claim, progress, complete all succeed.
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1001)).with_owner(tok2)).unwrap();
+        let claimed = s.claim_at("w1", Some(tok2), t(1001)).unwrap();
+        assert!(s.report_progress("w1", Some(tok2), &claimed.id, t(1002)));
+        assert!(s.complete("w1", Some(tok2), &claimed.id));
     }
 }
