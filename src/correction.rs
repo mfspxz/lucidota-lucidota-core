@@ -128,7 +128,12 @@ impl CorrectionStore {
     /// Verify every link in the hash chain. Pure; does not touch disk.
     pub fn verify_chain(&self) -> bool {
         let mut prev = "GENESIS".to_string();
-        for c in &self.entries {
+        for (i, c) in self.entries.iter().enumerate() {
+            // NIM-296 row 40: id must equal chain position. Previously a
+            // reordered/duplicated-id chain with recomputed hashes verified.
+            if c.id != i as u64 {
+                return false;
+            }
             if c.prev_hash != prev {
                 return false;
             }
@@ -143,6 +148,9 @@ impl CorrectionStore {
 
     /// Append a new correction. The rule is written to disk immediately (append-only).
     pub fn add(&mut self, rule: &str, category: &str, source: &str) -> io::Result<&Correction> {
+        if rule.trim().is_empty() || category.trim().is_empty() || source.trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "correction rule/category/source must be non-empty"));
+        }
         self.add_at(Utc::now(), rule, category, source)
     }
 
