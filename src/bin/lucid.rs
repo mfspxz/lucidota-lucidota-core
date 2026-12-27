@@ -5,8 +5,11 @@
 //! - `lucid correct find <query>` — search the correction memory
 //! - `lucid lint <file>` — scan text for banned hedge phrases
 //! - `lucid gate --claim ... --evidence ptr [--verified]...` — run the Claim Evidence Gate
+//! - `lucid call --input '{"op":"gate","input":{...}}' [--store PATH]` — one command, JSON response
+//! - `lucid serve [--store PATH]` — stdin JSONL commands, one JSON response per line
 
 use clap::{Args, Parser, Subcommand};
+use lucidota_core::command::CommandHost;
 use lucidota_core::correction::CorrectionStore;
 use lucidota_core::gate::{evaluate_resolved, Claim, EvidenceRef, FileEvidenceResolver, Verdict};
 use lucidota_core::lint::lint_text;
@@ -25,6 +28,18 @@ enum Cmd {
     Correct(CorrectArgs),
     Lint { file: PathBuf },
     Gate(GateArgs),
+    /// One transport-neutral command (JSON in, JSON response out).
+    Call {
+        #[arg(long)]
+        input: String,
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Serve stdin JSONL commands until EOF.
+    Serve {
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -66,6 +81,37 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
+        Cmd::Call { input, store } => {
+            let req: serde_json::Value =
+                serde_json::from_str(&input).map_err(|e| format!("--input is not JSON: {e}"))?;
+            let path = store.unwrap_or_else(CorrectionStore::default_path);
+            let mut host = CommandHost::open(&path).map_err(|e| e.to_string())?;
+            let resp = host.dispatch(&req);
+            println!("{}", serde_json::to_string(&resp).unwrap());
+            if resp["ok"].as_bool().unwrap_or(false) {
+                Ok(())
+            } else {
+                Err("command not ok (see JSON response)".into())
+            }
+        }
+        Cmd::Serve { store } => {
+            use std::io::{BufRead, Write};
+            let path = store.unwrap_or_else(CorrectionStore::default_path);
+            let mut host = CommandHost::open(&path).map_err(|e| e.to_string())?;
+            let stdin = std::io::stdin();
+            let mut out = std::io::stdout().lock();
+            for line in stdin.lock().lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let resp = host.dispatch_line(&line);
+                writeln!(out, "{}", serde_json::to_string(&resp).unwrap())
+                    .map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
         Cmd::Correct(a) => match a.op {
             CorrectOp::Add { rule, category, source } => {
                 let mut s = CorrectionStore::open(&CorrectionStore::default_path()).map_err(|e| e.to_string())?;

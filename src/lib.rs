@@ -11,6 +11,7 @@
 //!   heartbeats, task queue, stale-daemon detection. Deterministic; no threads.
 //! - [`lint`]: banned hedge-phrase scanner (the 2026-03-07 standing list).
 
+pub mod command;
 pub mod correction;
 pub mod fleet;
 pub mod gate;
