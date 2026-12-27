@@ -66,7 +66,11 @@ impl WorkerReceipt {
 
     /// Attach one piece of proof: a test log, a file path, a measured number.
     pub fn add_evidence(&mut self, evidence: &str) {
-        self.evidence.push(evidence.into());
+        // Blank evidence is no evidence: a whitespace-only string must not
+        // satisfy ready_for_audit's NoEvidence gate (round2 ids 54/55).
+        if !evidence.trim().is_empty() {
+            self.evidence.push(evidence.into());
+        }
     }
 
     pub fn evidence_count(&self) -> usize {
@@ -75,7 +79,7 @@ impl WorkerReceipt {
 
     /// Hand off for audit. Fails with [`ReceiptError::NoEvidence`] when empty.
     pub fn ready_for_audit(&self) -> Result<AuditHandoff, ReceiptError> {
-        if self.evidence.is_empty() {
+        if !self.evidence.iter().any(|e| !e.trim().is_empty()) {
             return Err(ReceiptError::NoEvidence);
         }
         Ok(AuditHandoff {
@@ -94,6 +98,17 @@ impl WorkerReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_evidence_refuses_handoff() {
+        let mut r = WorkerReceipt::new("w1", "build the thing");
+        r.add_evidence("");
+        r.add_evidence("   \n\t ");
+        assert_eq!(r.evidence_count(), 0);
+        assert_eq!(r.ready_for_audit().unwrap_err(), ReceiptError::NoEvidence);
+        r.add_evidence("cargo test: ok");
+        assert!(r.ready_for_audit().is_ok());
+    }
 
     #[test]
     fn empty_receipt_refuses_handoff() {
